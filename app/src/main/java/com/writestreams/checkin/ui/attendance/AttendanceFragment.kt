@@ -53,6 +53,16 @@ class AttendanceFragment : Fragment() {
         binding.recyclerView.layoutManager = LinearLayoutManager(requireContext())
         binding.recyclerView.adapter = adapter
 
+        // Sync on opening, so check-ins from the other tablet show now rather than at the next poll
+        val syncEngine = SyncEngine.getInstance(requireContext().applicationContext)
+        syncEngine.requestSyncNow()
+        binding.swipeRefreshLayout.setOnRefreshListener {
+            viewLifecycleOwner.lifecycleScope.launch {
+                syncEngine.syncNow()
+                binding.swipeRefreshLayout.isRefreshing = false
+            }
+        }
+
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {

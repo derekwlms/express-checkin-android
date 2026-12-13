@@ -15,7 +15,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -49,6 +51,10 @@ class SyncEngine private constructor(private val context: Context) {
 
     private val _status = MutableStateFlow(SyncStatus())
     val status: StateFlow<SyncStatus> = _status
+
+    // Cycle numbers, so syncNow() can wait for a cycle that started after it was called
+    private val cyclesStarted = MutableStateFlow(0L)
+    private val cyclesFinished = MutableStateFlow(0L)
 
     private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
     private var networkCallbackRegistered = false
@@ -85,12 +91,15 @@ class SyncEngine private constructor(private val context: Context) {
         if (loopJob?.isActive == true) return
         loopJob = scope.launch {
             while (isActive) {
+                val cycle = cyclesStarted.updateAndGet { it + 1 }
                 val reachable = try {
                     runSyncCycle()
                 } catch (e: Exception) {
                     Log.e(TAG, "Sync cycle failed", e)
                     false
                 }
+                if (!isActive) break    // stopped mid-cycle, so it didn't finish
+                cyclesFinished.value = cycle
                 val delayMs = if (reachable) FAST_POLL_MS else UNREACHABLE_POLL_MS
                 withTimeoutOrNull(delayMs) { syncTrigger.receive() }
             }
@@ -112,6 +121,14 @@ class SyncEngine private constructor(private val context: Context) {
 
     fun requestSyncNow() {
         syncTrigger.trySend(Unit)
+    }
+
+    // Runs a cycle now (or right after the one in progress) and waits for it to finish,
+    // giving up after timeoutMs (Breeze slow, or the engine stopped).
+    suspend fun syncNow(timeoutMs: Long = SYNC_NOW_TIMEOUT_MS) {
+        val target = cyclesStarted.value + 1
+        requestSyncNow()
+        withTimeoutOrNull(timeoutMs) { cyclesFinished.first { it >= target } }
     }
 
     private suspend fun runSyncCycle(): Boolean {
@@ -163,6 +180,8 @@ class SyncEngine private constructor(private val context: Context) {
     // person fetches) between tablets within about a poll interval.
     private suspend fun syncAttendance() {
         val instanceId = SettingsService.currentBreezeInstanceId(context)
+        // Taken before the request: a check-in sent to Breeze after this may be missing from the list
+        val listRequestedAt = LocalDateTime.now()
         val response = apiService.getAttendance(instanceId)
         if (!response.isSuccessful) {
             throw IllegalStateException("Attendance list returned ${response.code()}")
@@ -177,7 +196,8 @@ class SyncEngine private constructor(private val context: Context) {
         val actions = AttendanceMerge.plan(
             localCheckins = repository.getCheckinsForInstance(instanceId),
             localPersonIds = repository.getAllPersonIds(),
-            breezeCheckedInIds = checkedInIds
+            breezeCheckedInIds = checkedInIds,
+            listRequestedAt = listRequestedAt
         )
         val now = LocalDateTime.now()
         actions.markSynced.forEach {
@@ -228,6 +248,7 @@ class SyncEngine private constructor(private val context: Context) {
         private const val FAST_POLL_MS = 60_000L            // attendance fast path
         private const val UNREACHABLE_POLL_MS = 600_000L    // polite backoff while blocked/offline
         private const val PEOPLE_SYNC_INTERVAL_MINUTES = 15L
+        private const val SYNC_NOW_TIMEOUT_MS = 20_000L     // the list updates itself if a cycle runs longer
 
         private val BREEZE_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
 
